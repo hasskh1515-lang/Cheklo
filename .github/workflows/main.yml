@@ -1,0 +1,178 @@
+name: Build ChekYar Android APK - 0.5.7
+
+on:
+  workflow_dispatch:
+  push:
+    branches: [ main, master ]
+
+permissions:
+  contents: read
+
+concurrency:
+  group: chekyar-android-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  build-android:
+    name: Build Android APK (.NET MAUI 10)
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Setup .NET 10 SDK
+        uses: actions/setup-dotnet@v4
+        with:
+          dotnet-version: 10.0.100
+
+      - name: Setup Java 21
+        uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '21'
+
+      - name: Prepare source (folder or ZIP)
+        id: source
+        shell: bash
+        run: |
+          set -euo pipefail
+          PROJECT_PATH=""
+          if [[ -f "ChekYar/ChekYar.csproj" ]]; then
+            PROJECT_PATH="$(realpath ChekYar/ChekYar.csproj)"
+            echo "Using source folder committed at repository root."
+          else
+            ZIP_FILE="$(find . -maxdepth 3 -type f \( -iname 'ChekYar-Android-Source-*.zip' -o -iname '*ChekYar*.zip' \) -not -path './.git/*' | sort | tail -n 1 || true)"
+            if [[ -z "$ZIP_FILE" ]]; then
+              echo "::error title=Source code missing::The repository has main.yml but no ChekYar source folder or ChekYar source ZIP. Upload the provided ChekYar-Android-Source-0.5.7-BUILD-REPAIR.zip to the repository root, or extract it and commit the ChekYar folder."
+              echo "Repository files:"
+              find . -maxdepth 3 -type f | sort | head -200
+              exit 1
+            fi
+            echo "Found source archive: $ZIP_FILE"
+            mkdir -p "$RUNNER_TEMP/chekyar-source"
+            unzip -q "$ZIP_FILE" -d "$RUNNER_TEMP/chekyar-source"
+            PROJECT_CANDIDATE="$(find "$RUNNER_TEMP/chekyar-source" -type f -name 'ChekYar.csproj' -print -quit)"
+            if [[ -z "$PROJECT_CANDIDATE" ]]; then
+              echo "::error title=Invalid source ZIP::The uploaded ZIP does not contain ChekYar.csproj."
+              exit 1
+            fi
+            PROJECT_PATH="$(realpath "$PROJECT_CANDIDATE")"
+            echo "Extracted source archive successfully."
+          fi
+
+          PROJECT_DIR="$(dirname "$PROJECT_PATH")"
+          for REQUIRED in \
+            "App.xaml" \
+            "MauiProgram.cs" \
+            "Platforms/Android/AndroidManifest.xml" \
+            "Resources/AppIcon/appicon.png" \
+            "Resources/Splash/splash.svg"; do
+            if [[ ! -f "$PROJECT_DIR/$REQUIRED" ]]; then
+              echo "::error title=Incomplete source::Missing required file: $PROJECT_DIR/$REQUIRED"
+              exit 1
+            fi
+          done
+
+          if ! grep -q 'net10.0-android' "$PROJECT_PATH"; then
+            echo "::error title=Wrong target framework::Project must target net10.0-android."
+            exit 1
+          fi
+          if grep -Eqi 'OpenCvSharp5(\.runtime\.android)?' "$PROJECT_PATH"; then
+            echo "::error title=Obsolete OpenCV dependency::Remove OpenCvSharp5 package references; native Android graphics implementation is used."
+            exit 1
+          fi
+          echo "project_path=$PROJECT_PATH" >> "$GITHUB_OUTPUT"
+          echo "project_dir=$PROJECT_DIR" >> "$GITHUB_OUTPUT"
+
+      - name: Validate project XML and MAUI resource names
+        shell: bash
+        env:
+          PROJECT_PATH: ${{ steps.source.outputs.project_path }}
+        run: |
+          set -euo pipefail
+          PROJECT_DIR="$(dirname "$PROJECT_PATH")"
+          python3 - "$PROJECT_PATH" "$PROJECT_DIR" <<'PY'
+          import sys, pathlib, xml.etree.ElementTree as ET, re
+          project = pathlib.Path(sys.argv[1])
+          root = pathlib.Path(sys.argv[2])
+          ET.parse(project)
+          for p in root.rglob("*.xaml"):
+              ET.parse(p)
+          img = root / "Resources" / "Images"
+          if not img.is_dir():
+              raise SystemExit("Resources/Images directory is missing")
+          invalid=[]
+          for p in img.iterdir():
+              if p.is_file():
+                  stem=p.stem.lower()
+                  if not re.fullmatch(r"[a-z][a-z0-9_]*", stem):
+                      invalid.append(str(p))
+          if invalid:
+              raise SystemExit("Invalid MAUI resource names: " + ", ".join(invalid))
+          print("Project XML and XAML files: valid")
+          print("MAUI image resource filenames: valid")
+          PY
+
+      - name: Download offline Persian OCR model
+        shell: bash
+        env:
+          PROJECT_DIR: ${{ steps.source.outputs.project_dir }}
+        run: |
+          set -euo pipefail
+          mkdir -p "$PROJECT_DIR/Resources/Raw"
+          curl --fail --location --retry 3 \
+            https://github.com/tesseract-ocr/tessdata_fast/raw/main/fas.traineddata \
+            --output "$PROJECT_DIR/Resources/Raw/fas.traineddata"
+          test -s "$PROJECT_DIR/Resources/Raw/fas.traineddata"
+          echo "Persian OCR model downloaded."
+
+      - name: Install Android MAUI workload
+        run: dotnet workload install maui-android
+
+      - name: Verify SDK and Android workload
+        run: |
+          dotnet --info
+          dotnet workload list
+
+      - name: Restore Android target
+        shell: bash
+        env:
+          PROJECT_PATH: ${{ steps.source.outputs.project_path }}
+        run: |
+          set -euo pipefail
+          dotnet restore "$PROJECT_PATH" \
+            -p:TargetFrameworks=net10.0-android \
+            -p:TargetFramework=net10.0-android \
+            --source https://api.nuget.org/v3/index.json
+
+      - name: Build APK
+        shell: bash
+        env:
+          PROJECT_PATH: ${{ steps.source.outputs.project_path }}
+        run: |
+          set -euo pipefail
+          APK_OUTPUT="$RUNNER_TEMP/chekyar-apk"
+          mkdir -p "$APK_OUTPUT"
+          dotnet publish "$PROJECT_PATH" \
+            -f net10.0-android \
+            -c Release \
+            -p:TargetFrameworks=net10.0-android \
+            -p:AndroidPackageFormat=apk \
+            -p:ContinuousIntegrationBuild=true \
+            -o "$APK_OUTPUT"
+          APK_FILE="$(find "$APK_OUTPUT" -type f -name '*.apk' -print -quit)"
+          if [[ -z "$APK_FILE" ]]; then
+            echo "::error title=APK not produced::Publish completed but no APK was found."
+            exit 1
+          fi
+          echo "APK produced: $APK_FILE"
+          ls -lh "$APK_FILE"
+
+      - name: Upload APK artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: ChekYar-Android-APK-0.5.7
+          path: ${{ runner.temp }}/chekyar-apk/*.apk
+          if-no-files-found: error
+          retention-days: 14
